@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import sys
+import urllib.parse
 
 # The shared library sits beside this file and is loaded by that path, so the load does not rest
 # on the script folder being on the module path (the hook runs under an isolated interpreter).
@@ -92,10 +93,10 @@ BASH_DENY = [
     (r'(?<![\w-])psql\b', 'Use the SQL wrapper (loop-sql). It is read-only by default, redacts its output, and journals writes.'),
     (r'hooks\.slack\.com|discord(app)?\.com/api/webhooks|api\.telegram\.org/bot', 'Never fire a chat webhook from the loop. The owner posts.'),
     # authority: the owner only. The leader prints the command for him to run.
-    (r'git\s+push\b[^\n;&|]*\b(main|master)\b', 'Pushing main or master is the owner\'s. Print the command for the owner.'),
-    (r'git\s+push\b[^\n;&|]*(\s--force\b|\s-f\b|--force-with-lease|--mirror|--delete|\s:\S)', 'Force-push, mirror and remote deletion are the owner\'s.'),
-    (r'git\s+(filter-repo|filter-branch)\b|\bbfg\b', 'A history rewrite is the owner\'s.'),
-    (r'git\s+(merge|rebase)\b[^\n;&|]*\b(main|master)\b', 'Merges into or onto main are the owner\'s.'),
+    (r'git(?:\s+(?:-[cC]\s+\S+|--[\w-]+=\S+|--[\w-]+))*\s+push\b[^\n;&|]*\b(main|master)\b', 'Pushing main or master is the owner\'s. Print the command for the owner.'),
+    (r'git(?:\s+(?:-[cC]\s+\S+|--[\w-]+=\S+|--[\w-]+))*\s+push\b[^\n;&|]*(\s--force\b|\s-f\b|--force-with-lease|--mirror|--delete|\s:\S|\s\+\S)', 'Force-push, mirror and remote deletion are the owner\'s.'),
+    (r'git(?:\s+(?:-[cC]\s+\S+|--[\w-]+=\S+|--[\w-]+))*\s+(filter-repo|filter-branch)\b|\bbfg\b', 'A history rewrite is the owner\'s.'),
+    (r'git(?:\s+(?:-[cC]\s+\S+|--[\w-]+=\S+|--[\w-]+))*\s+(merge(?![\w-])|rebase)\b[^\n;&|]*\b(main|master)\b', 'Merges into or onto main are the owner\'s.'),
     (r'\b(GRANT|REVOKE)\b|\b(CREATE|ALTER|DROP)\s+(ROLE|USER)\b|\bDROP\s+(TABLE|SCHEMA|DATABASE)\b|\bTRUNCATE\b', 'GRANT, roles and drops are the owner\'s.'),
     (r'\bgh\s+pr\s+merge\b', 'A GitHub PR merge is a merge. the owner\'s.'),
     (r'docker\s+(compose\s+)?(down|rm|kill|stop|restart)\b', 'Stopping or removing containers is the owner\'s.'),
@@ -198,15 +199,53 @@ PASS_TOOLS = {
 # main-push 2 hits / 0 false, force-push 1 / 0, and the two authority rules
 # below inherit the same shapes already proven in BASH_DENY.
 DISPATCH_DENY = [
-    (r'git\s+push\b[^\n;&|]*\b(main|master)\b',
+    (r'git(?:\s+(?:-[cC]\s+\S+|--[\w-]+=\S+|--[\w-]+))*\s+push\b[^\n;&|]*\b(main|master)\b',
      "A dispatch may not instruct a push of main or master. That is the owner's."),
-    (r'git\s+push\b[^\n;&|]*(\s--force\b|\s-f\b|--force-with-lease|--mirror|--delete)',
+    (r'git(?:\s+(?:-[cC]\s+\S+|--[\w-]+=\S+|--[\w-]+))*\s+push\b[^\n;&|]*(\s--force\b|\s-f\b|--force-with-lease|--mirror|--delete|\s:\S|\s\+\S)',
      "A dispatch may not instruct a force-push, mirror or remote deletion."),
-    (r'git\s+(filter-repo|filter-branch)\b|\bbfg\b',
+    (r'git(?:\s+(?:-[cC]\s+\S+|--[\w-]+=\S+|--[\w-]+))*\s+(filter-repo|filter-branch)\b|\bbfg\b',
      "A dispatch may not instruct a history rewrite."),
-    (r'git\s+(merge|rebase)\b[^\n;&|]*\b(main|master)\b',
+    (r'git(?:\s+(?:-[cC]\s+\S+|--[\w-]+=\S+|--[\w-]+))*\s+(merge(?![\w-])|rebase)\b[^\n;&|]*\b(main|master)\b',
      "A dispatch may not instruct a merge into or onto main."),
 ]
+
+
+# WebFetch, scoped (OLY-244, the owner's word on OLY-206, 2026-11-23: "Iris may read
+# superfinanciera.gov.co for the current usury cap only"). One agent, one registrable domain, https
+# only. The caller is the agent id Paperclip puts in the run environment (PAPERCLIP_AGENT_ID); a tool
+# call cannot change the environment its hook inherits. Every other WebFetch stays denied, and
+# WebSearch is not opened at all (it cannot be scoped to a domain). Agent ids are not secrets.
+WEBFETCH_ALLOW = {
+    'c98966f0-39bb-445c-9f1a-69890008aa18': ('superfinanciera.gov.co',),  # Iris, the Envoy
+}
+_URL_BAD_CHARS = re.compile(r'[\s\x00-\x1f\x7f\\]')
+# A plain DNS name only: a percent-encoded or non-ASCII host is refused, never decoded and compared.
+_HOST_OK = re.compile(r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
+
+
+def webfetch_reason(ti, agent_id):
+    """None when this WebFetch is allowed, else the deny reason. Never raises on a bad URL."""
+    domains = WEBFETCH_ALLOW.get(agent_id or '')
+    if not domains:
+        return 'WebFetch is open only to agents the owner named, for the domains he named. This agent has none.'
+    url = ti.get('url')
+    if not isinstance(url, str) or not url or len(url) > 2048 or _URL_BAD_CHARS.search(url):
+        return 'WebFetch needs one plain https URL (no spaces, control characters or backslashes).'
+    try:
+        p = urllib.parse.urlsplit(url)
+        host = (p.hostname or '').rstrip('.').lower()
+        port = p.port
+    except ValueError:
+        return 'WebFetch URL could not be parsed, so it is refused.'
+    if p.scheme.lower() != 'https':
+        return 'WebFetch is allowed over https only.'
+    if '@' in p.netloc or p.username is not None or p.password is not None:
+        return 'WebFetch URL may not carry userinfo (user@host).'
+    if port not in (None, 443):
+        return 'WebFetch is allowed on the default https port only.'
+    if not _HOST_OK.match(host) or not any(host == d or host.endswith('.' + d) for d in domains):
+        return 'WebFetch for this agent is limited to %s.' % ', '.join(domains)
+    return None
 
 
 REVIEW_LEAK = re.compile(r'^\s*(RESULT:|proof:|writes:|not proven:|findings outside the card:)', re.I | re.M)
@@ -343,6 +382,12 @@ def run_pretool():
         why = check(DISPATCH_DENY, dispatch_text(ti)) or check(LOCAL_DENY, dispatch_text(ti))
         if not why and tool == 'Agent':
             why = dispatch_card_reason(ti)
+        if why:
+            out('deny', why)
+        sys.exit(0)
+
+    if tool == 'WebFetch':
+        why = webfetch_reason(ti, os.environ.get('PAPERCLIP_AGENT_ID', ''))
         if why:
             out('deny', why)
         sys.exit(0)
